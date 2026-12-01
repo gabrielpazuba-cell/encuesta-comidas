@@ -224,6 +224,39 @@ def armar_planilla_de_dispositivo(filas):
     return legibles
 
 
+def armar_planilla_de_duracion(filas):
+    """Cuánto tardó cada persona en hacer cada registro diario.
+
+    Una fila por registro (la misma fecha que sus comidas, para cruzarlas).
+    "como_se_obtuvo" dice de dónde sale el número:
+      medido               la app lo midió (desde el 01/12/2026): desde que
+                           entró a la encuesta, video incluido, hasta que la
+                           mandó. "detalle" trae los segundos de cada parte.
+      estimado_...         registros anteriores, en los que la app no medía
+                           el tiempo: "detalle" explica cómo se estimó.
+    Los segundos que pasó en cada comida van además en la columna
+    tiempo_respuesta_seg de las filas comida_hora de 2-registros-de-comidas.
+    """
+    legibles = []
+    for fila in filas:
+        if fila.get("tipo_registro") != "duracion":
+            continue
+        segundos = fila.get("tiempo_respuesta_seg")
+        legibles.append(
+            {
+                "usuario": fila.get("usuario"),
+                "fecha": fila.get("fecha"),
+                "segundos_totales": segundos,
+                "minutos_totales": round(segundos / 60, 2) if isinstance(segundos, (int, float)) else None,
+                "como_se_obtuvo": fila.get("item_nombre"),
+                "inicio": fila.get("item_categoria"),
+                "detalle": fila.get("item_detalle"),
+            }
+        )
+    legibles.sort(key=lambda r: (str(r["usuario"]), str(r["fecha"])))
+    return legibles
+
+
 def armar_zip(csvs_por_tabla):
     """Mete todos los CSV en un solo archivo comprimido, en memoria."""
     buffer = io.BytesIO()
@@ -252,6 +285,8 @@ def armar_mail(remitente, destino, nombre_archivo, contenido_zip, resumen):
         "  3-encuesta-final      -> la encuesta de cierre, escala 1 a 7\n"
         "  4-dispositivo         -> desde qué aparato hizo cada uno cada\n"
         "                           registro (celular, tablet o computadora)\n"
+        "  5-duracion-de-cada-carga -> cuánto tardó cada uno en cada registro\n"
+        "                           (medido desde el 01/12/2026; antes, estimado)\n"
         "  copia-completa-...    -> copia técnica de la tabla entera, para\n"
         "                           restaurar la base si hiciera falta\n\n"
         "--\n"
@@ -343,6 +378,11 @@ def main():
             "4-dispositivo",
             armar_planilla_de_dispositivo(filas_encuesta),
             ["usuario", "fecha", "aparato", "sistema", "detalle"],
+        ),
+        (
+            "5-duracion-de-cada-carga",
+            armar_planilla_de_duracion(filas_encuesta),
+            ["usuario", "fecha", "segundos_totales", "minutos_totales", "como_se_obtuvo", "inicio", "detalle"],
         ),
         ("copia-completa-encuesta_comidas", filas_encuesta, None),
     ]

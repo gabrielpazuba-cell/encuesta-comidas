@@ -896,6 +896,88 @@ def main(page: ft.Page):
             ir_a(fn_siguiente)
 
     # ==========================================================
+    # CRONÓMETRO DEL REGISTRO DEL DÍA
+    # ----------------------------------------------------------
+    # Mide cuánto tarda cada persona en hacer su registro diario: el total
+    # (desde que entra a la encuesta, video de instrucciones incluido, hasta
+    # que toca enviar) y cuánto de ese tiempo pasó en cada parte
+    # (instrucciones, cada comida, snacks).
+    #
+    # Hasta el 06/08/2026 la app medía los segundos de cada pantalla, pero
+    # con el rediseño del 07/08/2026 (guardar todo junto al final, para
+    # poder ir y volver por la encuesta) esa medición se perdió. Se recuperó
+    # el 01/12/2026 con este cronómetro, que convive con la navegación libre.
+    #
+    # Cómo mide: cada vez que se dibuja una pantalla (ver pantalla()), el
+    # rato desde la pantalla anterior se le suma a la parte a la que
+    # pertenecía esa pantalla anterior. Si la persona vuelve atrás al
+    # desayuno y lo corrige, ese rato se le suma al desayuno. Usa
+    # time.monotonic(), al que no lo afectan los cambios del reloj.
+    # ==========================================================
+    def arrancar_cronometro():
+        estado["_crono"] = {
+            "inicio": time.monotonic(),
+            "inicio_reloj": ahora_argentina().strftime("%Y-%m-%dT%H:%M:%S"),
+            "tramos": {},          # parte de la encuesta -> segundos acumulados
+            "tramo_actual": None,  # parte de la pantalla que está a la vista
+            "desde": None,         # desde cuándo está a la vista
+            "total": None,         # se fija una sola vez, al tocar enviar
+        }
+
+    def tramo_de_la_pantalla():
+        """A qué parte de la encuesta pertenece la pantalla que se dibuja."""
+        funcion = getattr(historial[-1], "pantalla", None) if historial else None
+        if funcion is mostrar_instrucciones:
+            return "Instrucciones"
+        if funcion not in (
+            mostrar_pregunta_hora,
+            mostrar_ingreso_items,
+            mostrar_tamano_item,
+            mostrar_pregunta_snack,
+            mostrar_hora_snack,
+        ):
+            return "Otras pantallas"
+        if estado["_contexto_snack"] is not None or estado["indice_comida"] >= len(COMIDAS_DEL_DIA):
+            return "Snacks"
+        return COMIDAS_DEL_DIA[estado["indice_comida"]]
+
+    def _sumar_al_tramo(crono, ahora):
+        if crono["tramo_actual"] is not None:
+            tramo = crono["tramo_actual"]
+            crono["tramos"][tramo] = crono["tramos"].get(tramo, 0.0) + (ahora - crono["desde"])
+
+    def anotar_tiempo_de_pantalla():
+        """Se llama cada vez que se dibuja una pantalla (desde pantalla())."""
+        crono = estado.get("_crono")
+        if not crono or crono["total"] is not None:
+            return  # no hay un registro del día en curso
+        ahora = time.monotonic()
+        _sumar_al_tramo(crono, ahora)
+        crono["tramo_actual"] = tramo_de_la_pantalla()
+        crono["desde"] = ahora
+
+    def parar_cronometro():
+        """Al tocar enviar: cierra la parte en curso y fija el total.
+
+        Si el envío falla y la persona toca "Reintentar", no se vuelve a
+        medir: el total queda hasta la primera vez que mandó la encuesta.
+        """
+        crono = estado.get("_crono")
+        if not crono or crono["total"] is not None:
+            return
+        ahora = time.monotonic()
+        _sumar_al_tramo(crono, ahora)
+        crono["tramo_actual"] = None
+        crono["total"] = ahora - crono["inicio"]
+
+    def segundos_del_tramo(nombre):
+        """Segundos que pasó en una parte de la encuesta (None si no pasó)."""
+        crono = estado.get("_crono")
+        if not crono or nombre not in crono["tramos"]:
+            return None
+        return round(crono["tramos"][nombre], 1)
+
+    # ==========================================================
     # DIBUJANTE DE PANTALLAS
     # ----------------------------------------------------------
     # Esta función arma cada pantalla: agrega el fondo, la "tarjeta"
@@ -903,6 +985,9 @@ def main(page: ft.Page):
     # Todas las pantallas la usan, así el diseño queda unificado.
     # ==========================================================
     def pantalla(*controles, mostrar_volver=True, overlays=None):
+        # Antes de dibujar: suma al cronómetro el rato que estuvo en la
+        # pantalla anterior (ver CRONÓMETRO DEL REGISTRO DEL DÍA).
+        anotar_tiempo_de_pantalla()
         page.controls.clear()
         page.overlay.clear()
         if overlays:
@@ -1834,6 +1919,8 @@ def main(page: ft.Page):
         hace una sola vez), y todos tienen que hacer exactamente lo mismo.
         """
         aplicar_progreso_guardado()
+        # Arranca el cronómetro del registro del día (video incluido).
+        arrancar_cronometro()
         # Arrancamos un historial nuevo para la encuesta: si no, al reanudar
         # directo en medio de una comida o en la parte de snacks, "Atrás"
         # quedaba con el menú principal debajo en la pila y te mandaba ahí de
@@ -4104,7 +4191,54 @@ def main(page: ft.Page):
             "tiempo_respuesta_seg": None,
         }
 
+    def fila_de_la_duracion(fecha_str):
+        """La fila que dice cuánto tardó la persona en hacer este registro.
+
+        Va en la misma tabla que las comidas, con tipo_registro "duracion"
+        (no hubo que tocar la estructura de la base), y queda atada a la
+        persona (usuario) y a su registro del día (la misma fecha que sus
+        comidas). Ver el CRONÓMETRO DEL REGISTRO DEL DÍA, más arriba.
+
+          tiempo_respuesta_seg  segundos totales, desde que entró a la
+                                encuesta (video incluido) hasta que la mandó
+          item_nombre           "medido". Las cargas de antes del 01/12/2026
+                                tienen en cambio una fila "estimado_..."
+                                cargada aparte, porque ahí no se midió.
+          item_categoria        fecha y hora en que empezó
+          item_detalle          segundos en cada parte de la encuesta
+          item_tamano           los mismos segundos totales pasados a
+                                minutos, para leerlo de un vistazo
+
+        Los segundos de cada comida van además en tiempo_respuesta_seg de
+        su fila "comida_hora".
+        """
+        crono = estado.get("_crono")
+        if not crono or crono["total"] is None:
+            return None
+        orden = ["Instrucciones"] + list(COMIDAS_DEL_DIA) + ["Snacks", "Otras pantallas"]
+        partes = [
+            f"{nombre}: {round(crono['tramos'][nombre], 1)} s"
+            for nombre in orden
+            if nombre in crono["tramos"]
+        ]
+        return {
+            "usuario": estado["email"],
+            "fecha": fecha_str,
+            "momento_dia": "duracion",
+            "hora_consumo": None,
+            "item_nombre": "medido",
+            "item_categoria": crono["inicio_reloj"],
+            "item_detalle": " | ".join(partes),
+            "item_tamano": f"{crono['total'] / 60:.1f} minutos",
+            "tipo_registro": "duracion",
+            "tuvo_comida": None,
+            "tiempo_respuesta_seg": round(crono["total"], 1),
+        }
+
     def enviar_datos_y_mostrar_agradecimiento():
+        # Lo primero: parar el cronómetro, antes de la pantalla de
+        # "Guardando..." (lo que tarde la red no es tiempo de la persona).
+        parar_cronometro()
         texto_estado = ft.Text("Guardando tus respuestas...", size=15, color=ft.Colors.GREY_700)
         pantalla(
             ft.ProgressRing(width=48, height=48),
@@ -4134,7 +4268,8 @@ def main(page: ft.Page):
                     "item_tamano": None,
                     "tipo_registro": "comida_hora",
                     "tuvo_comida": datos["tuvo"],
-                    "tiempo_respuesta_seg": None,
+                    # Segundos que pasó en las pantallas de esta comida.
+                    "tiempo_respuesta_seg": segundos_del_tramo(comida),
                 })
                 for item in datos["items"]:
                     registros.append({
@@ -4191,6 +4326,17 @@ def main(page: ft.Page):
                     print("No se pudo guardar el aparato del registro (el registro sí quedó).")
             except Exception as error:
                 print("Error al armar la fila del aparato (el registro sí quedó):", repr(error))
+
+            # Cuánto tardó en hacer este registro (ver fila_de_la_duracion).
+            # Igual que la del aparato: va aparte y sin frenar nada.
+            try:
+                fila_duracion = fila_de_la_duracion(ahora_str)
+                if fila_duracion is not None:
+                    guardado, _ = await asyncio.to_thread(enviar_o_actualizar_registro, fila_duracion, None)
+                    if not guardado:
+                        print("No se pudo guardar la duración del registro (el registro sí quedó).")
+            except Exception as error:
+                print("Error al armar la fila de la duración (el registro sí quedó):", repr(error))
 
             await asyncio.to_thread(marcar_usuario_completado_hoy)
             historial.clear()
