@@ -1,25 +1,40 @@
 name: Respaldo diario de la base
 
-# 06:00 UTC = 03:00 de la madrugada en Argentina (UTC-3). Se elige esa hora
-# para que el respaldo tome el día anterior ya cerrado, y para no pisarse
-# con los recordatorios (que salen 13:00 UTC). El cron de GitHub siempre va
-# en UTC y no ajusta por horario de verano: si cambia el huso, corregir a mano.
+# Nombre de cada corrida en la pestaña Actions. El control del respaldo (más
+# abajo) busca las corridas "Respaldo de las 3" para saber si el despertador
+# ya hizo el respaldo.
+run-name: "${{ github.event_name == 'schedule' && 'Respaldo (control de GitHub)' || inputs.dry_run && 'Respaldo (modo prueba)' || inputs.origen == 'despertador' && 'Respaldo de las 3' || 'Respaldo (a mano)' }}"
+
+# CÓMO SALE EL RESPALDO (desde el 03/12/2026; es igual en las TRES apps)
+#
+# A las 03:00 de Argentina lo dispara la compu de Gabriel (tarea de Windows
+# "Despertador respaldos comidas", en Desktop\Encuesta\despertador_recordatorios),
+# en las TRES apps en el mismo instante. Así los tres respaldos son una foto de
+# la base en el mismo momento, toman el día anterior ya cerrado y llevan la
+# misma fecha en el asunto. Si a las 03:00 no pudo, la misma tarea vuelve a
+# probar a las 10:05.
+#
+# El horario programado de GitHub queda como RESERVA: GitHub lo demora
+# muchísimo (en noviembre y diciembre de 2026, entre 7 y más de 20 horas, y
+# distinto en cada app). Cuando corre, se fija si en las últimas 24 horas ya
+# hubo un "Respaldo de las 3". Si lo hubo, no hace nada. Si no (por ejemplo,
+# la compu estuvo apagada), manda el respaldo igual, tarde.
 #
 # OJO: GitHub deshabilita los workflows programados de un repositorio que
 # pasa 60 días sin ninguna actividad. Si el estudio queda quieto mucho
 # tiempo, hay que volver a habilitarlo desde la pestaña Actions.
 on:
+  # 06:15 UTC = 03:15 de Argentina: un cuarto de hora DESPUÉS del despertador,
+  # para que el control siempre encuentre su corrida ya creada. El cron de
+  # GitHub va siempre en UTC y no ajusta por horario de verano.
   schedule:
-    - cron: "0 6 * * *"
+    - cron: "15 6 * * *"
   # Permite dispararlo a mano desde la pestaña Actions.
   #
   # La casilla de modo prueba arranca DESTILDADA a propósito: GitHub reinicia
-  # estos campos a su valor por defecto cada vez que se abre el panel, no
-  # recuerda lo que se eligió la vez anterior. Con el default en true había
-  # que acordarse de destildarla en cada corrida, y era fácil terminar
-  # ejecutando una prueba creyendo que se mandaba el respaldo de verdad.
-  # Ahora el botón hace lo obvio: mandar el respaldo. Para probar sin enviar,
-  # tildarla a mano.
+  # estos campos a su valor por defecto cada vez que se abre el panel. Con el
+  # default en true era fácil terminar ejecutando una prueba creyendo que se
+  # mandaba el respaldo de verdad. Para probar sin enviar, tildarla a mano.
   workflow_dispatch:
     inputs:
       dry_run:
@@ -30,20 +45,50 @@ on:
         description: "Mandar a otra dirección (dejá vacío para la del estudio)"
         type: string
         default: ""
+      origen:
+        description: "Quién lo dispara (lo completa el despertador; dejalo como está)"
+        type: string
+        default: "manual"
 
 jobs:
   respaldar:
     runs-on: ubuntu-latest
+    # Lo justo: leer el código y consultar las corridas anteriores (para el
+    # control del respaldo).
+    permissions:
+      contents: read
+      actions: read
     steps:
+      - name: Control del respaldo
+        id: control
+        if: github.event_name == 'schedule'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          desde=$(date -u -d '-24 hours' +%s)
+          ya=$(gh run list -R "$GITHUB_REPOSITORY" --workflow respaldo.yml --event workflow_dispatch --limit 30 \
+            --json displayTitle,status,conclusion,createdAt \
+            --jq "[.[] | select(.displayTitle == \"Respaldo de las 3\") | select((.createdAt | fromdateiso8601) >= $desde) | select(.status != \"completed\" or .conclusion == \"success\")] | length")
+          if [ "$ya" -gt 0 ]; then
+            echo "En las últimas 24 horas el despertador ya hizo el respaldo: este no hace nada."
+            echo "saltear=1" >> "$GITHUB_OUTPUT"
+          else
+            echo "En las últimas 24 horas NO hubo respaldo del despertador: se manda ahora."
+          fi
+
       - uses: actions/checkout@v4
+        if: steps.control.outputs.saltear != '1'
 
       - uses: actions/setup-python@v5
+        if: steps.control.outputs.saltear != '1'
         with:
           python-version: "3.12"
 
       - run: pip install requests
+        if: steps.control.outputs.saltear != '1'
 
       - name: Respaldar la base y mandarla por mail
+        if: steps.control.outputs.saltear != '1'
         env:
           GMAIL_USER: ${{ secrets.GMAIL_USER }}
           GMAIL_APP_PASSWORD: ${{ secrets.GMAIL_APP_PASSWORD }}
